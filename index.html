@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>XRPMan Holder Extractor</title>
+    <script src="https://unpkg.com/xrpl@2.3.0/build/xrpl-latest-min.js"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        body { background-color: #050505; color: #4ade80; font-family: 'Courier New', Courier, monospace; }
+        .hud-border { border: 1px solid #14532d; }
+        .scanline {
+            width: 100%; height: 2px; background: rgba(74, 222, 128, 0.1);
+            position: absolute; animation: scan 4s linear infinite;
+        }
+        @keyframes scan { from { top: 0; } to { top: 100%; } }
+    </style>
+</head>
+<body class="p-4 md:p-8">
+    <div class="max-w-4xl mx-auto relative overflow-hidden hud-border bg-black p-6 rounded-lg shadow-[0_0_20px_rgba(20,83,45,0.5)]">
+        <div class="scanline"></div>
+        
+        <header class="border-b border-lime-900 pb-4 mb-6">
+            <h1 class="text-3xl font-black tracking-tighter text-lime-400 uppercase">XMEME Ledger Scraper</h1>
+            <p class="text-xs text-lime-700">OPERATIONAL STATUS: READY | OPERATOR: XRPMAN</p>
+        </header>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-6 mb-6">
+            <div class="space-y-4">
+                <div>
+                    <label class="block text-[10px] uppercase font-bold text-lime-600 mb-1">Issuer Address</label>
+                    <input id="issuer" type="text" value="r4UPddYeGeZgDhSGPkooURsQtmGda4oYQW" 
+                        class="w-full bg-zinc-900 border border-lime-900 p-2 text-lime-400 focus:border-lime-400 outline-none">
+                </div>
+                <div>
+                    <label class="block text-[10px] uppercase font-bold text-lime-600 mb-1">Currency Code (Ticker)</label>
+                    <input id="currency" type="text" value="xmeme" 
+                        class="w-full bg-zinc-900 border border-lime-900 p-2 text-lime-400 focus:border-lime-400 outline-none">
+                </div>
+                <button id="startBtn" onclick="startExtraction()" 
+                    class="w-full bg-lime-500 text-black font-black py-3 hover:bg-lime-400 transition-all uppercase tracking-widest">
+                    Initialize Extraction
+                </button>
+            </div>
+
+            <div class="bg-zinc-900 border border-lime-900 p-4 flex flex-col justify-center items-center text-center">
+                <div id="statusText" class="text-sm mb-2">Awaiting Commands...</div>
+                <div id="progressCount" class="text-4xl font-bold text-white">0</div>
+                <div class="text-[10px] text-lime-700 mt-2 uppercase">Holders Identified</div>
+            </div>
+        </div>
+
+        <div id="log" class="bg-black border border-lime-900 h-48 overflow-y-auto p-3 text-[10px] text-lime-800 mb-6">
+            [SYS] Terminal Initialized...<br>
+            [SYS] XRPMan override enabled...
+        </div>
+
+        <div class="flex gap-4">
+            <button id="downloadBtn" onclick="downloadCSV()" disabled
+                class="flex-1 border border-lime-500 text-lime-500 font-bold py-2 hover:bg-lime-500 hover:text-black disabled:opacity-30 disabled:hover:bg-transparent">
+                Download CSV
+            </button>
+        </div>
+    </div>
+
+    <script>
+        let allHolders = [];
+        const logEl = document.getElementById('log');
+
+        function logger(msg) {
+            const div = document.createElement('div');
+            div.innerHTML = `[${new Date().toLocaleTimeString()}] ${msg}`;
+            logEl.appendChild(div);
+            logEl.scrollTop = logEl.scrollHeight;
+        }
+
+        async function startExtraction() {
+            const issuer = document.getElementById('issuer').value.trim();
+            const currency = document.getElementById('currency').value.trim();
+            const startBtn = document.getElementById('startBtn');
+            const downloadBtn = document.getElementById('downloadBtn');
+            const progressEl = document.getElementById('progressCount');
+            const statusText = document.getElementById('statusText');
+
+            if (!issuer) return alert("Enter Issuer");
+
+            startBtn.disabled = true;
+            downloadBtn.disabled = true;
+            allHolders = [];
+            progressEl.innerText = "0";
+            statusText.innerText = "Connecting to Mainnet...";
+            logger(`Starting extraction for ${currency} on ${issuer}...`);
+
+            // Using HTTPS/JSON-RPC failover as WebSockets are often unstable in sandboxed iframes
+            const rpcNodes = ["https://xrplcluster.com", "https://s1.ripple.com:51234", "https://s2.ripple.com:51234"];
+            let activeRpc = null;
+
+            for (const node of rpcNodes) {
+                try {
+                    logger(`Testing RPC connection to ${node}...`);
+                    const response = await fetch(node, {
+                        method: 'POST',
+                        body: JSON.stringify({ method: 'server_info', params: [{}] })
+                    });
+                    if (response.ok) {
+                        activeRpc = node;
+                        logger(`Success! Using RPC: ${node}`);
+                        break;
+                    }
+                } catch (e) {
+                    logger(`Node ${node} failed: ${e.message}`);
+                }
+            }
+
+            if (!activeRpc) {
+                logger("ERROR: All nodes failed. Checking for WebSocket fallback...");
+                // Emergency WebSocket attempt if RPC fails
+                try {
+                    const client = new xrpl.Client("wss://xrplcluster.com");
+                    await client.connect();
+                    await runExtraction(client, true, issuer, currency);
+                    return;
+                } catch(e) {
+                    logger("CRITICAL: WebSocket fallback failed.");
+                    statusText.innerText = "Connection Failed.";
+                    startBtn.disabled = false;
+                    return;
+                }
+            }
+
+            // Execute via RPC
+            await runRpcExtraction(activeRpc, issuer, currency);
+        }
+
+        async function runRpcExtraction(url, issuer, currency) {
+            const progressEl = document.getElementById('progressCount');
+            const statusText = document.getElementById('statusText');
+            const downloadBtn = document.getElementById('downloadBtn');
+            const startBtn = document.getElementById('startBtn');
+
+            try {
+                statusText.innerText = "Paginating Trustlines...";
+                let marker = undefined;
+                let hasMore = true;
+
+                while (hasMore) {
+                    const response = await fetch(url, {
+                        method: 'POST',
+                        body: JSON.stringify({
+                            method: "account_lines",
+                            params: [{
+                                account: issuer,
+                                ledger_index: "validated",
+                                limit: 400,
+                                marker: marker
+                            }]
+                        })
+                    });
+
+                    const data = await response.json();
+                    const result = data.result;
+
+                    if (data.status === "error" || result.status === "error") {
+                        throw new Error(result.error_message || "RPC Error");
+                    }
+
+                    const lines = result.lines || [];
+                    const filtered = lines.filter(l => {
+                        return l.currency === currency || 
+                               l.currency === currency.toUpperCase() ||
+                               l.currency.startsWith('584D454D45');
+                    });
+                    
+                    filtered.forEach(l => {
+                        allHolders.push({
+                            address: l.account,
+                            balance: Math.abs(parseFloat(l.balance)),
+                            limit: l.limit
+                        });
+                    });
+
+                    progressEl.innerText = allHolders.length;
+                    marker = result.marker;
+                    hasMore = !!marker;
+                    
+                    logger(`Batch retrieved. Current count: ${allHolders.length}`);
+                }
+
+                statusText.innerText = "Extraction Complete!";
+                downloadBtn.disabled = false;
+                logger(`SUCCESS: ${allHolders.length} total holders found.`);
+            } catch (err) {
+                logger(`RPC ERROR: ${err.message}`);
+                statusText.innerText = "Extraction Failed.";
+            } finally {
+                startBtn.disabled = false;
+            }
+        }
+
+        async function runExtraction(client, isWs, issuer, currency) {
+            const progressEl = document.getElementById('progressCount');
+            const statusText = document.getElementById('statusText');
+            const downloadBtn = document.getElementById('downloadBtn');
+            const startBtn = document.getElementById('startBtn');
+
+            try {
+                let marker = undefined;
+                let hasMore = true;
+                while (hasMore) {
+                    const response = await client.request({
+                        command: "account_lines",
+                        account: issuer,
+                        ledger_index: "validated",
+                        limit: 400,
+                        marker: marker
+                    });
+                    const lines = response.result.lines || [];
+                    lines.filter(l => l.currency === currency || l.currency.startsWith('584D454D45')).forEach(l => {
+                        allHolders.push({ address: l.account, balance: Math.abs(parseFloat(l.balance)), limit: l.limit });
+                    });
+                    progressEl.innerText = allHolders.length;
+                    marker = response.result.marker;
+                    hasMore = !!marker;
+                }
+                statusText.innerText = "Extraction Complete!";
+                downloadBtn.disabled = false;
+            } catch (e) {
+                logger("WS Error: " + e.message);
+            } finally {
+                if (isWs) await client.disconnect();
+                startBtn.disabled = false;
+            }
+        }
+
+        function downloadCSV() {
+            if (allHolders.length === 0) return;
+            let csv = "Address,Balance,Limit\n";
+            allHolders.forEach(h => { csv += `${h.address},${h.balance},${h.limit}\n`; });
+            const blob = new Blob([csv], { type: 'text/csv' });
+            const url = window.URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.style.display = 'none';
+            a.href = url;
+            a.download = 'xmeme_holders_full.csv';
+            document.body.appendChild(a);
+            a.click();
+            setTimeout(() => {
+                window.URL.revokeObjectURL(url);
+                document.body.removeChild(a);
+            }, 100);
+            logger("CSV file generated and downloaded.");
+        }
+    </script>
+</body>
+</html>
